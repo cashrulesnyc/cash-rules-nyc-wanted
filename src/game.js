@@ -299,6 +299,7 @@ function onVehHit(a, b, rv) {
     if (o.role === 'civ' && !o.parked && rv > 3) { addHeat(1.5); o.ai.stun = 2.5; }
     if (o.parked && rv > 1.5) plowKick(P, o, rv * 0.5);
     if (rv > 6) G.shake = Math.max(G.shake, Math.min(0.8, rv * 0.04));
+    if (rv > 2.5) padRumble(o.role === 'cop' ? rv * 0.07 : rv * 0.04, rv * 0.06, o.role === 'cop' ? 220 : 140);
   }
 }
 function armorK() { return 1; }
@@ -316,6 +317,7 @@ function buyUpgrade(k) {
 function gameOver(kind) {
   if (G.state === 'over' || G.state === 'title') return;
   G.state = 'over';
+  padRumble(1, 1, kind === 'busted' ? 420 : 650);
   const t = G.runTime, best = Math.max(SAVE.best, t); const newBest = t > SAVE.best + 0.5; SAVE.best = best;
   let extra = '';
   // Permanent economy (master file §8/§21): no run ending ever takes money. Everything earned is already in the bank.
@@ -342,10 +344,10 @@ function stepPlay(dt) {
   const P = G.P;
   G.runTime += dt; G.grace = Math.max(0, G.grace - dt); G.godT = Math.max(0, (G.godT || 0) - dt);
   // input
-  const I = G.input, kL = I.l || I.keys.ArrowLeft || I.keys.KeyA, kR = I.r || I.keys.ArrowRight || I.keys.KeyD, kB = I.b || I.keys.ArrowDown || I.keys.KeyS || I.keys.Space || (I.l && I.r);
+  const I = G.input, kL = I.l || I.keys.ArrowLeft || I.keys.KeyA, kR = I.r || I.keys.ArrowRight || I.keys.KeyD, kB = I.b || I.keys.ArrowDown || I.keys.KeyS || I.keys.Space || (I.l && I.r) || PAD.brake;
   if (P.alive && P.sink === 0) {
-    P.thr = kB ? -1 : 1;
-    const st = (kR ? 1 : 0) - (kL ? 1 : 0);
+    P.thr = kB ? -1 : PAD.idx >= 0 ? PAD.gas : 1;            // controller: auto gas, or hold RT (analog) if chosen in Settings
+    const st = Math.max(-1, Math.min(1, (kR ? 1 : 0) - (kL ? 1 : 0) + PAD.steer));   // stick is analog
     P.steer += (st - P.steer) * Math.min(1, dt * 14);
     if (I.l && I.r) P.steer = 0;
   }
@@ -360,7 +362,7 @@ function stepPlay(dt) {
     const imp = collideWorld(v, dt, onPropHit);
     if (imp > 5) {
       if (v !== P) damage(v, (imp - 5) * 1.35); // walls/buildings: NPCs only; the player is immune
-      if (v === P) { G.shake = Math.max(G.shake, Math.min(0.9, imp * 0.05)); if (G.t - G.lastCrash > 0.15) { AUD.crash(imp); G.lastCrash = G.t; } puff(P.x + Math.sin(P.h) * 1.1, 0.6, P.z - Math.cos(P.h) * 1.1, hex('#ffe08a'), 6, { size: 0.12, v: 7, vy: 3, life: 0.35, m: 2, g: 12 }); }
+      if (v === P) { G.shake = Math.max(G.shake, Math.min(0.9, imp * 0.05)); padRumble(imp * 0.04, imp * 0.06, 120); if (G.t - G.lastCrash > 0.15) { AUD.crash(imp); G.lastCrash = G.t; } puff(P.x + Math.sin(P.h) * 1.1, 0.6, P.z - Math.cos(P.h) * 1.1, hex('#ffe08a'), 6, { size: 0.12, v: 7, vy: 3, life: 0.35, m: 2, g: 12 }); }
     }
   }
   collideVehicles(all, onVehHit);
@@ -785,6 +787,157 @@ function pause(on) {
   else if (!on && G.state === 'pause') { G.state = 'play'; $('pause').classList.remove('on'); }
 }
 
+// ---------- Bluetooth / USB game controller (Gamepad API, "standard" layout) ----------
+// Buttons by position: 0 bottom, 1 right, 2 left, 3 top, 4 LB, 5 RB, 6 LT, 7 RT, 8 view/select, 9 menu/start,
+// 12-15 d-pad up/down/left/right. Labels follow the controller family (or the BUTTON ICONS setting).
+const PAD_DEF = { steer: 'both', gas: 'auto', brake: 'lt', sens: 'med', dz: 'med', rumble: true, icons: 'auto' };
+SAVE.pad = Object.assign({}, PAD_DEF, SAVE.pad || {});
+const PAD_LABELS = {
+  xbox: { a: 'A', b: 'B', x: 'X', y: 'Y', lb: 'LB', rb: 'RB', lt: 'LT', rt: 'RT', view: 'VIEW', menu: 'MENU' },
+  ps: { a: '✕', b: '○', x: '□', y: '△', lb: 'L1', rb: 'R1', lt: 'L2', rt: 'R2', view: 'CREATE', menu: 'OPTIONS' },
+  nin: { a: 'B', b: 'A', x: 'Y', y: 'X', lb: 'L', rb: 'R', lt: 'ZL', rt: 'ZR', view: '−', menu: '+' }
+};
+const PAD_BTN = { a: 0, b: 1, x: 2, y: 3, lb: 4, rb: 5, lt: 6, rt: 7, view: 8, menu: 9, up: 12, down: 13, left: 14, right: 15 };
+const PAD = { idx: -1, id: '', fam: 'xbox', prev: [], steer: 0, brake: false, gas: 1, active: false, navDir: '', navT: 0, rumbleT: 0 };
+function padFamily(id) {
+  if (/054c|playstation|dualshock|dualsense|ps[345]/i.test(id)) return 'ps';
+  if (/057e|nintendo|pro controller|joy-?con|switch/i.test(id)) return 'nin';
+  return 'xbox';
+}
+function padLbl(k) { return (PAD_LABELS[SAVE.pad.icons === 'auto' ? PAD.fam : SAVE.pad.icons] || PAD_LABELS.xbox)[k]; }
+function padGet() {
+  const list = navigator.getGamepads ? navigator.getGamepads() : [];
+  if (PAD.idx >= 0 && list[PAD.idx] && list[PAD.idx].connected) return list[PAD.idx];
+  for (const g of list) if (g && g.connected) { PAD.idx = g.index; PAD.id = g.id; PAD.fam = padFamily(g.id); return g; }
+  PAD.idx = -1; return null;
+}
+function padVal(g, i) { const b = g.buttons[i]; return b ? (typeof b === 'object' ? (b.pressed ? Math.max(b.value, 0.5) : b.value) : b) : 0; }
+function padRumble(strong, weak, ms) {
+  if (!SAVE.pad.rumble || !PAD.active || G.t < PAD.rumbleT) return;
+  const g = padGet(), va = g && g.vibrationActuator; if (!va || !va.playEffect) return;
+  PAD.rumbleT = G.t + ms / 1000 * 0.6;
+  try { va.playEffect(va.type || 'dual-rumble', { duration: ms, strongMagnitude: Math.min(1, strong), weakMagnitude: Math.min(1, weak) }); } catch (e) { }
+}
+// the overlay a controller drives right now (top-most first)
+function padLayer() {
+  for (const k of ['settings', 'boroSheet', 'missions']) if ($(k).classList.contains('on')) return $(k);
+  if (G.state === 'garage') return $('garage');
+  if (G.state === 'pause') return $('pause');
+  if ($('over').classList.contains('on')) return $('over');
+  if (G.state === 'title') return $('title');
+  return null;
+}
+const PAD_FIRST = { title: 'playBtn', pause: 'resumeBtn', over: 'againBtn', garage: 'garAct' };
+function padButtons(L) { return [...L.querySelectorAll('button')].filter(b => !b.disabled && b.offsetParent !== null && b.getClientRects().length); }
+function padFocus(el) { if (!el) return; document.body.classList.add('padf'); el.focus({ preventScroll: true }); el.scrollIntoView({ block: 'nearest', inline: 'nearest' }); }
+// focused button of the layer; the first press on a fresh screen only puts the focus on its main button
+function padCurrent(L, fresh) {
+  const els = padButtons(L), a = document.activeElement;
+  if (els.includes(a)) return a;
+  const f = (PAD_FIRST[L.id] && $(PAD_FIRST[L.id])) || L.querySelector('.opts button, #boros button.sel, #boros button, #misList button');
+  const el = f && els.includes(f) ? f : els[0];
+  padFocus(el); return fresh ? null : el;
+}
+function padMove(L, dx, dy) {
+  const cur = padCurrent(L, true); if (!cur) return;
+  const r = cur.getBoundingClientRect(), cx = r.left + r.width / 2, cy = r.top + r.height / 2;
+  let best = null, bs = 1e9;
+  for (const e of padButtons(L)) {
+    if (e === cur) continue;
+    const q = e.getBoundingClientRect(), ex = q.left + q.width / 2, ey = q.top + q.height / 2;
+    const along = (ex - cx) * dx + (ey - cy) * dy, perp = Math.abs((ex - cx) * dy - (ey - cy) * dx);
+    if (along < 4) continue;
+    const s = along + perp * 2.2; if (s < bs) { bs = s; best = e; }
+  }
+  if (best) { padFocus(best); AUD.blip(620, 700, 0.03, 'square', 0.02); }
+}
+function padBack() {
+  for (const k of ['settings', 'boroSheet']) if ($(k).classList.contains('on')) { $(k).classList.remove('on'); padFocus($(k === 'settings' ? 'setBtn' : 'boroBtn')); return; }
+  if ($('missions').classList.contains('on')) { openMissions(false); padFocus($('misBtn')); return; }
+  if (G.state === 'garage') { closeGarage(); return; }
+  if (G.state === 'pause') { pause(false); return; }
+}
+function pollPad(dt) {
+  const g = padGet();
+  if (!g) { PAD.steer = 0; PAD.brake = false; PAD.gas = 1; PAD.prev = []; return; }
+  const P = SAVE.pad, now = g.buttons.map((_, i) => padVal(g, i) > 0.5);
+  const hit = k => now[PAD_BTN[k]] && !PAD.prev[PAD_BTN[k]];
+  if (now.some(Boolean) || Math.abs(g.axes[0] || 0) > 0.5 || Math.abs(g.axes[1] || 0) > 0.5) {
+    if (!PAD.active) { PAD.active = true; renderPadSettings(); }
+  }
+  // driving
+  const dz = { sm: 0.08, med: 0.15, lg: 0.24 }[P.dz] || 0.15, ex = { low: 1.7, med: 1.25, high: 0.85 }[P.sens] || 1.25;
+  let ax = g.axes[0] || 0; ax = Math.abs(ax) < dz ? 0 : Math.sign(ax) * Math.pow((Math.abs(ax) - dz) / (1 - dz), ex);
+  const dp = (now[PAD_BTN.right] ? 1 : 0) - (now[PAD_BTN.left] ? 1 : 0);
+  PAD.steer = Math.max(-1, Math.min(1, (P.steer !== 'dpad' ? ax : 0) + (P.steer !== 'stick' ? dp : 0)));
+  PAD.brake = padVal(g, PAD_BTN[P.brake]) > 0.35 || (P.steer !== 'stick' && now[PAD_BTN.down]);
+  PAD.gas = P.gas === 'rt' ? Math.min(1, padVal(g, PAD_BTN.rt) * 1.25) : 1;
+  if (G.state === 'play') {
+    if (hit('menu') || hit('view')) pause(true);
+  } else {
+    const L = padLayer();
+    if (L) {
+      if ((hit('menu') || hit('view')) && G.state === 'pause') pause(false);
+      else if (hit('menu') && G.state === 'title' && L.id === 'title') $('playBtn').click();
+      else if (hit('a')) { const c = padCurrent(L, L.id !== 'over' && L.id !== 'pause' && L.id !== 'title'); if (c) c.click(); }
+      else if (hit('b')) padBack();
+      else if (G.state === 'garage' && (hit('lb') || hit('rb'))) garStep(hit('rb') ? 1 : -1);
+      // d-pad / left stick: move focus with key-repeat
+      const sx = g.axes[0] || 0, sy = g.axes[1] || 0;
+      const dir = now[PAD_BTN.up] || sy < -0.6 ? 'u' : now[PAD_BTN.down] || sy > 0.6 ? 'd' : now[PAD_BTN.left] || sx < -0.6 ? 'l' : now[PAD_BTN.right] || sx > 0.6 ? 'r' : '';
+      if (dir && (dir !== PAD.navDir || G.t > PAD.navT)) {
+        PAD.navT = G.t + (dir !== PAD.navDir ? 0.38 : 0.13);
+        const v = { u: [0, -1], d: [0, 1], l: [-1, 0], r: [1, 0] }[dir]; padMove(L, v[0], v[1]);
+      }
+      PAD.navDir = dir;
+    }
+  }
+  PAD.prev = now;
+  if ($('settings').classList.contains('on')) padTestDraw();
+}
+function padTestDraw() {
+  const el = $('padTest'); if (!el) return;
+  const on = PAD.idx >= 0;
+  el.style.display = on ? 'flex' : 'none'; if (!on) return;
+  $('padSteerBar').style.left = (50 + PAD.steer * 50) + '%';
+  $('padBrakeLt').classList.toggle('on', PAD.brake);
+  $('padGasLt').classList.toggle('on', PAD.gas > 0.1 && !PAD.brake);
+}
+function renderPadSettings() {
+  const st = $('padStat'); if (!st) return;
+  const on = padGet() !== null;
+  st.textContent = on ? '● ' + (PAD.id.replace(/\(.*?\)/g, '').trim().slice(0, 28) || 'CONTROLLER') : 'NOT CONNECTED';
+  st.classList.toggle('on', on);
+  document.querySelectorAll('#settings [data-l]').forEach(e => e.textContent = padLbl(e.dataset.l));
+  document.querySelectorAll('#settings .seg').forEach(s => s.querySelectorAll('button').forEach(b => b.classList.toggle('sel', String(SAVE.pad[s.dataset.k]) === b.dataset.v)));
+  // brake on the trigger that's also the gas makes no sense: hide RT-brake combos (gas is always RT)
+  $('padTip').innerHTML = on
+    ? `Drive: ${SAVE.pad.steer === 'dpad' ? 'D-pad' : SAVE.pad.steer === 'stick' ? 'left stick' : 'left stick or D-pad'} · brake <b>${padLbl(SAVE.pad.brake)}</b>${SAVE.pad.gas === 'rt' ? ' · gas <b>' + padLbl('rt') + '</b>' : ''} · pause <b>${padLbl('menu')}</b> · map <b>${padLbl('view')}</b><br>Menus: D-pad to move · <b>${padLbl('a')}</b> select · <b>${padLbl('b')}</b> back · <b>${padLbl('lb')}</b>/<b>${padLbl('rb')}</b> switch cars`
+    : 'Pair a controller in your phone\'s Bluetooth settings (Xbox, PlayStation, Switch Pro or MFi), then press any button on it.';
+  padTestDraw();
+}
+window.addEventListener('gamepadconnected', e => {
+  PAD.idx = e.gamepad.index; PAD.id = e.gamepad.id; PAD.fam = padFamily(e.gamepad.id); PAD.active = true;
+  toast('🎮 CONTROLLER CONNECTED'); renderPadSettings();
+  if (AUD.ctx && AUD.ctx.state === 'suspended' && SAVE.sound) setTimeout(() => toast('TAP THE SCREEN ONCE FOR SOUND'), 2200);
+  const L = padLayer(); if (L) padCurrent(L);
+});
+window.addEventListener('gamepaddisconnected', e => {
+  if (e.gamepad.index !== PAD.idx) return;
+  PAD.idx = -1; PAD.active = false; PAD.steer = 0; PAD.brake = false; PAD.gas = 1; PAD.prev = [];
+  if (G.state === 'play') pause(true);
+  toast('CONTROLLER DISCONNECTED'); renderPadSettings();
+});
+window.addEventListener('pointerdown', () => document.body.classList.remove('padf'), true);
+function setupPadSettings() {
+  document.querySelectorAll('#settings .seg').forEach(s => s.querySelectorAll('button').forEach(b => b.onclick = () => {
+    const k = s.dataset.k; SAVE.pad[k] = b.dataset.v === 'true' ? true : b.dataset.v === 'false' ? false : b.dataset.v;
+    if (k === 'rumble' && SAVE.pad.rumble) { PAD.rumbleT = 0; padRumble(0.6, 0.6, 180); }
+    save(); renderPadSettings();
+  }));
+  renderPadSettings();
+}
+
 // ---------- title / menus ----------
 let titleCar = SAVE.car;
 const BORO_LABEL = { MANHATTAN: 'MANHATTAN', BROOKLYN: 'BROOKLYN', QUEENS: 'QUEENS', BRONX: 'THE BRONX', 'STATEN ISLAND': 'STATEN ISLAND' };
@@ -832,7 +985,8 @@ function startRun() {
 function setupMenus() {
   $('playBtn').onclick = () => { AUD.init(); titleCar = SAVE.car; startRun(); };
   $('garBtn').onclick = () => { AUD.init(); openGarage(); };
-  $('setBtn').onclick = () => { renderTitle(); $('settings').classList.add('on'); };
+  $('setBtn').onclick = () => { renderTitle(); renderPadSettings(); $('settings').classList.add('on'); };
+  setupPadSettings();
   $('boroBtn').onclick = () => { renderTitle(); $('boroSheet').classList.add('on'); };
   document.querySelectorAll('[data-close]').forEach(b => b.onclick = () => $(b.dataset.close).classList.remove('on'));
   document.querySelectorAll('.sheetov').forEach(o => o.addEventListener('click', e => { if (e.target === o) o.classList.remove('on'); }));
@@ -864,6 +1018,7 @@ let last = 0, acc = 0, fpsT = 0, fpsN = 0, lowFps = 0;
 function frame(now) {
   requestAnimationFrame(frame);
   const t = now / 1000; let dt = Math.min(0.05, (now - last) / 1000 || 0.016); last = now; G.t = t;
+  pollPad(dt);
   const P = G.P;
   if (P) WORLD.update(P.x, P.z);
   if (G.state === 'play') {
